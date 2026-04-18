@@ -1,6 +1,21 @@
 import os
 import subprocess
+from curses.ascii import isdigit
+from sys import stdout
+
 import pandas as pd
+
+def get_geometry_type(input_file):
+    layer_name = os.path.splitext(os.path.basename(input_file))[0]
+    result = subprocess.run(
+        ["ogrinfo", "-al", "-so", input_file, layer_name],
+        capture_output=True, text=True
+    )
+    output = result.stdout + result.stderr
+    for line in output.splitlines():
+        if "Geometry" in line:
+            return line.split(":", 1)[1].strip().upper()
+    return "UNKNOWN"
 
 def clean_sql(file_path):
     with open(file_path, "r")as file:
@@ -48,9 +63,40 @@ def create_qmd(output_path):
     with open(output_path, 'w') as f:
         f.write(qmd_content)
 
+def build_ogr2ogr_cmd(input_file, output_sql, table_name, layer_name, geom_type):
+    cmd = [
+        "ogr2ogr",
+        "-f", "PGDump",
+        output_sql,
+        input_file,
+        "-nln", table_name,
+        "-t_srs", "EPSG:4326",
+        "-sql", F"SELECT * FROM \"{layer_name}\"",
+        "-explodecollections",
+        "-lco", "GEOMETRY_NAME=geom",
+        "-lco", "LAUNDER=YES",
+        "-lco", "POSTGIS_VERSION=2.2",
+        "-skipfailures",
+        "-overwrite"
+    ]
+
+    if "MULTI" in geom_type or "COLLECTION" in geom_type or "UNKNOWN" in geom_type:
+        cmd += ["-nlt", "POLYGON"]
+    else:
+        cmd += ["-nlt", "CONVERT_TO_POLYGON"]
+    return cmd
+
+
 def process_tab(input_file, base_save_path, master_map):
     file_name = os.path.basename(input_file)
     code = "".join(filter(str.isdigit, file_name))
+
+    base_name = os.path.splitext(file_name)[0].lower()
+    is_blok = base_name.endswith("bl")
+    is_plain = base_name.isdigit()
+
+    if not (is_plain or is_blok):
+        return
 
     if len(code) < 7:
         return
@@ -83,22 +129,22 @@ def process_tab(input_file, base_save_path, master_map):
     output_sql = os.path.join(dest_dir, f"{base_output}.sql")
     output_qmd = os.path.join(dest_dir, f"{base_output}.qmd")
 
-    cmd = [
-        "ogr2ogr",
-        "-f", "PGDump",
-        output_sql,
-        input_file,
-        "-nln", table_name,
-        "-t_srs", "EPSG:4326",
-        "-nlt", "POLYGON",
-        "-lco", "GEOMETRY_NAME=geom",
-        "-overwrite"
-    ]
+    layer_name = os.path.splitext(file_name)[0]
+
+    geom_type = get_geometry_type(input_file)
+
+    cmd = build_ogr2ogr_cmd(input_file, output_sql, table_name, layer_name, geom_type)
 
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     if os.path.exists(output_sql):
-        clean_sql(output_sql)
+        file_size = os.path.getsize(output_sql)
+        if file_size == 0:
+            print(f"[!] Warning Empty file: {output_sql}")
+        else:
+            clean_sql(output_sql)
+    else:
+        print(f"[x] Failed to create {input_file}")
     create_qmd(output_qmd)
 
 def directory_mapping(excel_kec, excel_kel):
