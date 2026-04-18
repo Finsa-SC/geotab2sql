@@ -28,7 +28,7 @@ def main():
     files = [f for f in os.listdir(path) if f.lower().endswith(".tab") ]
 
     for file in files:
-        process_tab(os.path.join(path, file), save_path, folder_map)
+        process_tab(os.path.join(path, file), save_path, folder_map, kec_code)
         print(f"Processing {file}")
 
     print("Converting success!")

@@ -48,20 +48,25 @@ def create_qmd(output_path):
     with open(output_path, 'w') as f:
         f.write(qmd_content)
 
-def process_tab(input_file, save_path, folder_map):
+def process_tab(input_file, save_path, folder_map, kec_code):
     file_name = os.path.basename(input_file)
     code = "".join(filter(str.isdigit, file_name))
     kel_code = code[-3:]
 
-    folder_name = folder_map.get(kel_code, kel_code)
-    if "bl" in file_name.lower():
-        table_name = "qgis_blok"
-        base_output = f"{code}bl"
-        dest_dir = os.path.join(save_path, folder_name, "blok")
-    else:
-        table_name = "qgis_location"
+    if kel_code == kec_code:
+        table_name = "qgis_kelurahan"
+        dest_dir = save_path
         base_output = code
-        dest_dir = os.path.join(save_path, folder_name)
+    else:
+        folder_name = folder_map.get(kel_code, kel_code)
+        if "bl" in file_name.lower():
+            table_name = "qgis_blok"
+            base_output = f"{code}bl"
+            dest_dir = os.path.join(save_path, folder_name, "blok")
+        else:
+            table_name = "qgis_location"
+            base_output = code
+            dest_dir = os.path.join(save_path, folder_name)
 
     os.makedirs(dest_dir, exist_ok=True)
 
