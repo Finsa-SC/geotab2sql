@@ -2,6 +2,7 @@ from processing import process_tab, directory_mapping
 
 import os
 import dotenv
+from concurrent.futures import ProcessPoolExecutor
 
 dotenv.load_dotenv()
 SAVE_PATH = os.getenv("SAVE_PATH")
@@ -25,12 +26,19 @@ def main():
 
     files = [f for f in os.listdir(path) if f.lower().endswith(".tab") ]
 
+    with ProcessPoolExecutor(max_workers=os.cpu_count())as executor:
+        futures = []
+        for file in files:
+            full_input_file = os.path.join(path, file)
+            futures.append(
+                executor.submit(process_tab, full_input_file, save_path, folder_map)
+            )
+            print(f"Queued: {file}")
+        for future in futures:
+            future.result()
 
-    for file in files:
-        process_tab(os.path.join(path, file), save_path, folder_map)
-        print(f"Processing {file}")
+    print("\nConverting success!")
 
-    print("Converting success!")
 
 if __name__ == "__main__":
     main()
