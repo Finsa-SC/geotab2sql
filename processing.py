@@ -48,25 +48,35 @@ def create_qmd(output_path):
     with open(output_path, 'w') as f:
         f.write(qmd_content)
 
-def process_tab(input_file, save_path, folder_map, kec_code):
+def process_tab(input_file, base_save_path, master_map):
     file_name = os.path.basename(input_file)
     code = "".join(filter(str.isdigit, file_name))
-    kel_code = code[-3:]
 
-    if kel_code == kec_code:
+    if len(code) < 7:
+        return
+
+    kec_code = code[4:7]
+    if kec_code not in master_map:
+        return
+
+    kec_data = master_map[kec_code]
+    kec_folder_name = f"{kec_code}-{kec_data['kec_name']}"
+
+    if len(code) == 7:
         table_name = "qgis_kelurahan"
-        dest_dir = save_path
+        dest_dir = os.path.join(base_save_path, kec_folder_name)
         base_output = code
     else:
-        folder_name = folder_map.get(kel_code, kel_code)
+        kel_code = code[7:10]
+        kel_folder_name = master_map[kec_code]['kelurahan'].get(kel_code, kel_code)
         if "bl" in file_name.lower():
             table_name = "qgis_blok"
             base_output = f"{code}bl"
-            dest_dir = os.path.join(save_path, folder_name, "blok")
+            dest_dir = os.path.join(base_save_path, kec_folder_name, kel_folder_name, "blok")
         else:
             table_name = "qgis_location"
             base_output = code
-            dest_dir = os.path.join(save_path, folder_name)
+            dest_dir = os.path.join(base_save_path, kec_folder_name, kel_folder_name)
 
     os.makedirs(dest_dir, exist_ok=True)
 
@@ -91,19 +101,29 @@ def process_tab(input_file, save_path, folder_map, kec_code):
         clean_sql(output_sql)
     create_qmd(output_qmd)
 
-def directory_mapping(excel_path, kd_kecamatan):
-    df = pd.read_excel(excel_path, engine='openpyxl')
-
-    kd_kecamatan_str = str(kd_kecamatan).zfill(3)
+def directory_mapping(excel_kec, excel_kel):
+    df_kec = pd.read_excel(excel_kec, engine='openpyxl')
+    df_kel = pd.read_excel(excel_kel, engine='openpyxl')
 
     mapping = {}
-    for _, row in df.iterrows():
-        current_kec = str(row.iloc[3]).zfill(3)
+    ##Kecamatan
+    for _, row in df_kec.iterrows():
+        kec_code = str(row.iloc[3]).zfill(3)
+        kec_name = str(row.iloc[4]).upper().strip()
+        mapping[kec_code] = {
+            'kec_name': kec_name,
+            'kelurahan': {}
+        }
 
-        if current_kec == kd_kecamatan_str:
-            kel_code = str(row.iloc[4]).zfill(3)
-            kel_name = str(row.iloc[6]).upper()
-            mapping[kel_code] = f"{kel_code}-{kel_name}"
-            print(mapping)
+    ##Kelurahan
+    for _, row in df_kel.iterrows():
+        kec_code = str(row.iloc[3]).zfill(3)
+        kel_code = str(row.iloc[4]).zfill(3)
+        kel_name = str(row.iloc[6]).upper().strip()
+
+        if kec_code in mapping:
+            mapping[kec_code]['kelurahan'][kel_code] = f"{kel_code}-{kel_name}"
+        else:
+            pass
 
     return mapping
