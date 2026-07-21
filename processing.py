@@ -73,6 +73,8 @@ log = logging.getLogger("migrasi_wonosobo")
 RE_BIDANG = re.compile(r"^(\d{10})\.TAB$", re.IGNORECASE)
 RE_BLOK = re.compile(r"^(\d{10})BL\.TAB$", re.IGNORECASE)
 RE_KELURAHAN_INDEX = re.compile(r"^(\d{7})\.TAB$", re.IGNORECASE)
+RE_BANGUNAN = re.compile(r"^(\d{10})BG\.TAB$", re.IGNORECASE)
+RE_BANGUNAN_ANEH = re.compile(r"^\d+BG\.TAB$", re.IGNORECASE)  # untuk deteksi nama file bg yang jumlah digitnya salah
 
 NOP_LEN = 18
 KODE_BLOK_LEN = 13
@@ -216,6 +218,51 @@ def parse_kode10(kode_raw: str | None):
     }
 
 
+def parse_nop_bangunan(nop_raw: str | None, kode_wilayah_file: KodeWilayah):
+    """
+    NOP bangunan 21 karakter = NOP standar 18 digit + 3 digit nomor urut
+    bangunan (1 bidang bisa punya beberapa bangunan). Kolom nop di tabel
+    map_bangunan cukup varchar, jadi 21 karakter penuh disimpan apa adanya
+    di kolom nop, sedangkan field terstruktur (kd_propinsi dst) diambil
+    dari 18 digit pertama.
+
+    Aturan bisnis: kosong -> SKIP (return None). Selain itu (termasuk yang
+    formatnya rusak/bukan 21 digit) tetap diikutsertakan, kode wilayah pakai
+    fallback dari nama file kalau tidak bisa diparse terstruktur (konsisten
+    dengan aturan parse_nop untuk bidang).
+    """
+    if not nop_raw:
+        return None
+    nop = nop_raw.strip()
+    if not nop:
+        return None
+
+    if len(nop) >= NOP_LEN and nop[:NOP_LEN].isdigit():
+        depan18 = nop[:NOP_LEN]
+        return {
+            "kd_propinsi": depan18[0:2],
+            "kd_dati2": depan18[2:4],
+            "kd_kecamatan": depan18[4:7],
+            "kd_kelurahan": depan18[7:10],
+            "kd_blok": depan18[10:13],
+            "no_urut": depan18[13:17],
+            "kd_jns_op": depan18[17:18],
+            "nop": nop,
+        }
+
+    # Fallback: tidak bisa diparse terstruktur, tapi ada isinya -> tetap masuk
+    return {
+        "kd_propinsi": kode_wilayah_file.kd_propinsi,
+        "kd_dati2": kode_wilayah_file.kd_dati2,
+        "kd_kecamatan": kode_wilayah_file.kd_kecamatan,
+        "kd_kelurahan": kode_wilayah_file.kd_kelurahan,
+        "kd_blok": "-",
+        "no_urut": "-",
+        "kd_jns_op": "-",
+        "nop": nop,
+    }
+
+
 def pecah_jadi_polygon(geom: "ogr.Geometry | None") -> list:
     """
     Paksa geometry jadi list Polygon murni (wajib Polygon, bukan Multi/Line/dll):
@@ -289,6 +336,7 @@ class MigrasiWonosobo:
             "kelurahan_ok": 0, "kelurahan_skip": 0,
             "kelurahan_gagal": 0,
             "nama_kelurahan_update": 0, "nama_kelurahan_tidak_ketemu": 0,
+            "bangunan_ok": 0, "bangunan_skip": 0,
         }
 
         # Menampung detail baris yang di-skip, untuk diekspor ke CSV di akhir
@@ -332,6 +380,7 @@ class MigrasiWonosobo:
         file_bidang: dict[str, str] = {}
         file_blok: dict[str, str] = {}
         file_index_kelurahan: list[str] = []
+        file_bangunan: dict[str, str] = {}
 
         for path in semua_tab:
             nama = os.path.basename(path)
@@ -339,6 +388,18 @@ class MigrasiWonosobo:
             m_blok = RE_BLOK.match(nama)
             if m_blok:
                 file_blok[m_blok.group(1)] = path
+                continue
+
+            m_bangunan = RE_BANGUNAN.match(nama)
+            if m_bangunan:
+                file_bangunan[m_bangunan.group(1)] = path
+                continue
+
+            if RE_BANGUNAN_ANEH.match(nama) and not m_bangunan:
+                log.warning(
+                    "File bangunan dengan jumlah digit tidak sesuai (harus 10 digit), dilewati: %s",
+                    nama,
+                )
                 continue
 
             m_bidang = RE_BIDANG.match(nama)
@@ -350,12 +411,12 @@ class MigrasiWonosobo:
             if m_index_kel:
                 file_index_kelurahan.append(path)
                 continue
-            # selain pola di atas (bg/jl/sg/si/tx, dst) -> di luar scope, dilewati
+            # selain pola di atas (jl/sg/si/tx, dst) -> di luar scope, dilewati
 
-        semua_kode = sorted(set(file_bidang) | set(file_blok))
+        semua_kode = sorted(set(file_bidang) | set(file_blok) | set(file_bangunan))
         log.info(
-            "Ditemukan %d kelurahan (file bidang: %d, file blok: %d)",
-            len(semua_kode), len(file_bidang), len(file_blok),
+            "Ditemukan %d kelurahan (file bidang: %d, file blok: %d, file bangunan: %d)",
+            len(semua_kode), len(file_bidang), len(file_blok), len(file_bangunan),
         )
 
         for kode in semua_kode:
@@ -373,6 +434,11 @@ class MigrasiWonosobo:
                     geom_blok_wkt = self.proses_blok(kode, file_blok[kode])
                 else:
                     log.warning("[%s] tidak ada file blok", kode)
+
+                if kode in file_bangunan:
+                    self.proses_bangunan(kode, file_bangunan[kode])
+                else:
+                    log.warning("[%s] tidak ada file bangunan", kode)
 
                 # Prioritaskan dissolve dari BLOK (lebih sedikit poligon -> lebih ringan
                 # & sudah representasi batas administratif), fallback ke BIDANG.
@@ -560,6 +626,86 @@ class MigrasiWonosobo:
         return semua_wkt
 
     # ------------------------------------------------------------------
+    # BANGUNAN
+    # ------------------------------------------------------------------
+
+    def proses_bangunan(self, kode_kelurahan: str, path: str):
+        """
+        Proses file bangunan (pola nama: <10 digit>bg.TAB, field: d_nop 21 karakter).
+        Aturan bisnis: NOP kosong -> skip, selain itu tetap dimasukin ke map_bangunan.
+        """
+        ds = ogr.Open(path)
+        if ds is None:
+            log.error("[%s] gagal buka file bangunan: %s", kode_kelurahan, path)
+            return
+        layer = ds.GetLayer(0)
+        transformer = dapatkan_transformer_ke_wgs84(layer)
+        kode_wilayah_file = parse_kode_dari_nama_file(kode_kelurahan)
+
+        rows = []
+
+        for feat in layer:
+            nop_raw = feat.GetField("d_nop")
+            parsed = parse_nop_bangunan(nop_raw, kode_wilayah_file)
+            if not parsed:
+                # Aturan bisnis bangunan: kosong -> skip, tidak dicatat ke hasil_skip.csv
+                # karena ini memang perilaku yang diharapkan (bukan anomali data).
+                self.stat["bangunan_skip"] += 1
+                continue
+
+            polys = pecah_jadi_polygon(feat.GetGeometryRef())
+            if not polys:
+                self.stat["bangunan_skip"] += 1
+                log.warning(
+                    "[%s] bangunan NOP %s geometrinya bukan Polygon/MultiPolygon, dilewati",
+                    kode_kelurahan, parsed["nop"],
+                )
+                self.catat_skip(kode_kelurahan, "bangunan", parsed["nop"], "geometri bukan Polygon/MultiPolygon")
+                continue
+
+            for poly in polys:
+                poly = bersihkan_geometri(poly)
+                if poly is None:
+                    self.stat["bangunan_skip"] += 1
+                    log.warning(
+                        "[%s] bangunan NOP %s geometrinya invalid/kosong setelah dibersihkan, dilewati",
+                        kode_kelurahan, parsed["nop"],
+                    )
+                    self.catat_skip(kode_kelurahan, "bangunan", parsed["nop"], "geometri invalid/kosong setelah dibersihkan")
+                    continue
+
+                if transformer is not None:
+                    poly.Transform(transformer)
+
+                wkt = poly.ExportToWkt()
+                rows.append((
+                    parsed["kd_propinsi"], parsed["kd_dati2"],
+                    parsed["kd_kecamatan"], parsed["kd_kelurahan"],
+                    parsed["kd_blok"], parsed["no_urut"], parsed["kd_jns_op"],
+                    parsed["nop"], wkt, self.default_user_id,
+                ))
+
+        ds = None
+
+        if rows:
+            sql = """
+                INSERT INTO map_bangunan
+                    (kd_propinsi, kd_dati2, kd_kecamatan, kd_kelurahan,
+                     kd_blok, no_urut, kd_jns_op, nop, geom,
+                     created_by, created_at, updated_at)
+                VALUES %s
+            """
+            template = (
+                "(%s,%s,%s,%s,%s,%s,%s,%s,"
+                "ST_SetSRID(ST_GeomFromText(%s),4326),%s,NOW(),NOW())"
+            )
+            with self.conn.cursor() as cur:
+                psycopg2.extras.execute_values(cur, sql, rows, template=template, page_size=500)
+
+        self.stat["bangunan_ok"] += len(rows)
+        log.info("[%s] bangunan: %d baris masuk", kode_kelurahan, len(rows))
+
+    # ------------------------------------------------------------------
     # KELURAHAN (dissolve)
     # ------------------------------------------------------------------
 
@@ -668,6 +814,7 @@ class MigrasiWonosobo:
         log.info("RINGKASAN MIGRASI")
         log.info("Bidang     : %d masuk, %d dilewati", self.stat["bidang_ok"], self.stat["bidang_skip"])
         log.info("Blok       : %d masuk, %d dilewati", self.stat["blok_ok"], self.stat["blok_skip"])
+        log.info("Bangunan   : %d masuk, %d dilewati", self.stat["bangunan_ok"], self.stat["bangunan_skip"])
         log.info(
             "Kelurahan  : %d masuk, %d dilewati, %d gagal (rollback)",
             self.stat["kelurahan_ok"], self.stat["kelurahan_skip"], self.stat["kelurahan_gagal"],
