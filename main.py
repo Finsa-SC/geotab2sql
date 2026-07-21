@@ -1,43 +1,70 @@
-from processing import process_tab, directory_mapping
-
+import logging
 import os
 import dotenv
-from concurrent.futures import ProcessPoolExecutor
 
-dotenv.load_dotenv()
-SAVE_PATH = os.getenv("SAVE_PATH")
-SOURCE_PATH = os.getenv("SOURCE_PATH")
-EXCEL_KEL = os.getenv("EXCEL_PATH_KELURAHAN")
-EXCEL_KEC = os.getenv("EXCEL_PATH_KECAMATAN")
+from processing import MigrasiWonosobo
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("main")
+
+
+def bangun_dsn() -> str:
+    """Susun connection string PostgreSQL dari variabel DB_* di .env."""
+    host = os.environ.get("DB_HOST", "127.0.0.1")
+    port = os.environ.get("DB_PORT", "5432")
+    name = os.environ.get("DB_NAME")
+    user = os.environ.get("DB_USER")
+    password = os.environ.get("DB_PASSWORD", "")
+
+    if not name or not user:
+        raise SystemExit(
+            "DB_NAME dan DB_USER wajib diisi di .env (lihat .env.example)"
+        )
+
+    return f"postgresql://{user}:{password}@{host}:{port}/{name}"
+
 
 def main():
-    print("Starting Converting to PSQL")
-    path = os.path.join(SOURCE_PATH)
-    save_path = os.path.join(SAVE_PATH)
+    dotenv.load_dotenv()
 
-    if not os.path.exists(path):
-        print("Path doesn't exists!!")
-        exit(0)
+    source_path = os.environ.get("SOURCE_PATH")
+    if not source_path:
+        raise SystemExit("SOURCE_PATH wajib diisi di .env (folder hasil extract peta.zip)")
+    if not os.path.isdir(source_path):
+        raise SystemExit(f"SOURCE_PATH tidak ditemukan / bukan folder: {source_path}")
 
-    folder_map = directory_mapping(EXCEL_KEC, EXCEL_KEL)
-    if not folder_map:
-        print("Kecamatan not found!!")
-        return
+    user_id_raw = os.environ.get("DEFAULT_USER_ID")
+    default_user_id = int(user_id_raw) if user_id_raw else None
 
-    files = [f for f in os.listdir(path) if f.lower().endswith(".tab") ]
+    # Path output CSV untuk daftar baris yang di-skip (bidang/blok invalid).
+    # Bisa diatur lewat .env (CSV_OUTPUT), default "hasil_skip.csv" di folder kerja.
+    csv_output = os.environ.get("CSV_OUTPUT", "hasil_skip.csv")
 
-    with ProcessPoolExecutor(max_workers=os.cpu_count())as executor:
-        futures = []
-        for file in files:
-            full_input_file = os.path.join(path, file)
-            futures.append(
-                executor.submit(process_tab, full_input_file, save_path, folder_map)
-            )
-            print(f"Queued: {file}")
-        for future in futures:
-            future.result()
+    dsn = bangun_dsn()
 
-    print("\nConverting success!")
+    log.info("Sumber file : %s", source_path)
+    log.info(
+        "Target DB   : %s@%s:%s/%s",
+        os.environ.get("DB_USER"),
+        os.environ.get("DB_HOST", "127.0.0.1"),
+        os.environ.get("DB_PORT", "5432"),
+        os.environ.get("DB_NAME"),
+    )
+    log.info("Output CSV skip : %s", csv_output)
+
+    migrasi = MigrasiWonosobo(
+        dsn=dsn,
+        source_dir=source_path,
+        default_user_id=default_user_id,
+        csv_output=csv_output,
+    )
+    try:
+        migrasi.jalankan()
+    finally:
+        migrasi.close()
 
 
 if __name__ == "__main__":
