@@ -127,4 +127,5 @@ special/*
 !special/.gitkeep
 !result/.gitkeep
 
+hasil_skip.csv
 *.xlsx
