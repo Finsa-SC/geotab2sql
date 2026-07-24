@@ -219,23 +219,19 @@ def parse_kode10(kode_raw: str | None):
 
 
 def parse_nop_bangunan(nop_raw: str | None, kode_wilayah_file: KodeWilayah):
-    """
-    NOP bangunan 21 karakter = NOP standar 18 digit + 3 digit nomor urut
-    bangunan (1 bidang bisa punya beberapa bangunan). Kolom nop di tabel
-    map_bangunan cukup varchar, jadi 21 karakter penuh disimpan apa adanya
-    di kolom nop, sedangkan field terstruktur (kd_propinsi dst) diambil
-    dari 18 digit pertama.
+    nop = (nop_raw or "").strip()
 
-    Aturan bisnis: kosong -> SKIP (return None). Selain itu (termasuk yang
-    formatnya rusak/bukan 21 digit) tetap diikutsertakan, kode wilayah pakai
-    fallback dari nama file kalau tidak bisa diparse terstruktur (konsisten
-    dengan aturan parse_nop untuk bidang).
-    """
-    if not nop_raw:
-        return None
-    nop = nop_raw.strip()
     if not nop:
-        return None
+        return {
+            "kd_propinsi": kode_wilayah_file.kd_propinsi,
+            "kd_dati2": kode_wilayah_file.kd_dati2,
+            "kd_kecamatan": kode_wilayah_file.kd_kecamatan,
+            "kd_kelurahan": kode_wilayah_file.kd_kelurahan,
+            "kd_blok": "-",
+            "no_urut": "-",
+            "kd_jns_op": "-",
+            "nop": "0",
+        }
 
     if len(nop) >= NOP_LEN and nop[:NOP_LEN].isdigit():
         depan18 = nop[:NOP_LEN]
@@ -632,7 +628,9 @@ class MigrasiWonosobo:
     def proses_bangunan(self, kode_kelurahan: str, path: str):
         """
         Proses file bangunan (pola nama: <10 digit>bg.TAB, field: d_nop 21 karakter).
-        Aturan bisnis: NOP kosong -> skip, selain itu tetap dimasukin ke map_bangunan.
+        Aturan bisnis TERBARU: SEMUA fitur dimasukkan, termasuk NOP kosong
+        (kode wilayah dari nama file, nop='0'). Yang masih bisa di-skip cuma
+        soal geometri (bukan polygon / invalid setelah dibersihkan).
         """
         ds = ogr.Open(path)
         if ds is None:
@@ -647,11 +645,6 @@ class MigrasiWonosobo:
         for feat in layer:
             nop_raw = feat.GetField("d_nop")
             parsed = parse_nop_bangunan(nop_raw, kode_wilayah_file)
-            if not parsed:
-                # Aturan bisnis bangunan: kosong -> skip, tidak dicatat ke hasil_skip.csv
-                # karena ini memang perilaku yang diharapkan (bukan anomali data).
-                self.stat["bangunan_skip"] += 1
-                continue
 
             polys = pecah_jadi_polygon(feat.GetGeometryRef())
             if not polys:
