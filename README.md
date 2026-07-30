@@ -1,144 +1,159 @@
 # geotab2sql
 
-A Python utility to batch-convert QGIS `.TAB` spatial files (polygon and multipolygon) into PostgreSQL-ready `.sql` dump files, organized by administrative region.
+Migrasi peta GeoTab (format MapInfo `.TAB`) Kabupaten Wonosobo ke PostgreSQL/PostGIS, secara langsung tanpa file `.sql` perantara.
 
----
+## Data yang dimigrasikan
 
-## Overview
+| Tabel | Sumber file | Isi |
+|---|---|---|
+| `map_kelurahan` | dissolve dari blok/bidang + `<7 digit>.TAB` | Batas kelurahan/desa + nama |
+| `map_blok` | `<10 digit>bl.TAB` | Batas blok |
+| `map_bidang` | `<10 digit>.TAB` | Bidang tanah (persil) |
+| `map_bangunan` | `<10 digit>bg.TAB` | Bangunan |
+| `map_jalan` | `<10 digit>jl.TAB` | Jaringan jalan |
+| `map_sungai` | `<10 digit>sg.TAB` | Jaringan sungai/saluran |
 
-`geotab2sql` automates the conversion of MapInfo `.TAB` geospatial files into PostgreSQL `INSERT` statements. It handles both regular polygons and multipolygon geometries, auto-detects geometry types, organizes output by district (Kecamatan) and sub-district (Kelurahan), and generates QGIS metadata (`.qmd`) files alongside each SQL output.
+Kode 10 digit di awal nama file = `kd_propinsi(2) + kd_dati2(2) + kd_kecamatan(3) + kd_kelurahan(3)`.
 
----
+## Struktur project
 
-## Features
-
-- Converts `.TAB` files to PostgreSQL-compatible SQL using `ogr2ogr`
-- Auto-detects geometry type (Polygon / MultiPolygon) and applies the correct conversion flags
-- Filters and processes only target file types:
-  - Plain numeric files (e.g., `3318100016.TAB`) → `qgis_location` / `qgis_kelurahan`
-  - Files ending in `bl` (e.g., `3318120018bl.TAB`) → `qgis_blok`
-- Skips non-polygon files (roads `jl`, rivers `sg`, points `si`, etc.)
-- Organizes output into a folder hierarchy based on Kecamatan and Kelurahan codes
-- Generates `.qmd` QGIS metadata files (WGS 84 / EPSG:4326) for each output
-- Parallel processing via `ProcessPoolExecutor` for fast batch conversion
-
----
-
-## Requirements
-
-- Python 3.10+
-- [GDAL/OGR](https://gdal.org/) (`ogr2ogr` and `ogrinfo` must be available in `PATH`)
-- Python dependencies (see `pyproject.toml`):
-  - `pandas`
-  - `openpyxl`
-  - `python-dotenv`
-
----
-
-## Installation
-
-```bash
-git clone https://github.com/Finsa-SC/geotab2sql.git
-cd geotab2sql
-
-# Using uv (recommended)
-uv sync
-
-# Or using pip
-pip install -r requirements.txt
+```
+main.py            -> entry point, baca konfigurasi dari .env, jalankan migrasi
+processing.py       -> semua logic parsing .TAB, validasi geometri, insert ke Postgres
+export_csv.py       -> export data dari Postgres ke CSV per kecamatan per tabel
+export_sql.py       -> export data dari Postgres ke 1 file .sql (schema + data), standalone
+hasil_skip.csv       -> (hasil run) daftar baris yang di-skip beserta alasannya
 ```
 
----
-
-## Configuration
-
-Copy the example environment file and fill in your paths:
+## Setup
 
 ```bash
 cp .env.example .env
+# isi .env sesuai kredensial & path kamu (lihat bagian Konfigurasi di bawah)
+
+uv sync  # atau: pip install -r requirements.txt --break-system-packages
 ```
 
-Edit `.env`:
+Requirement: PostgreSQL + PostGIS, GDAL (versi python harus sama dengan `ogr2ogr` di sistem), `psycopg2-binary`, `python-dotenv`.
+
+## Konfigurasi (`.env`)
 
 ```env
-SOURCE_PATH=/path/to/folder/containing/tab/files
-SAVE_PATH=/path/to/output/folder
-EXCEL_PATH_KECAMATAN=/path/to/kecamatan.xlsx
-EXCEL_PATH_KELURAHAN=/path/to/kelurahan.xlsx
+# Wajib - untuk migrasi (main.py) dan export (export_csv.py / export_sql.py)
+SOURCE_PATH=/path/ke/folder/peta       # folder hasil extract peta.zip, dicari .TAB rekursif
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=wonosobo_smartgis
+DB_USER=miko
+DB_PASSWORD=xxxxx
+
+# Opsional
+DEFAULT_USER_ID=2          # dipakai untuk kolom created_by (kecuali map_jalan, lihat catatan)
+CSV_OUTPUT=hasil_skip.csv  # path file CSV daftar skip dari main.py
+
+# Untuk export_csv.py
+CSV_EXPORT_DIR=result/hasil_csv
+
+# Untuk export_sql.py
+SQL_EXPORT_FILE=result/hasil_migrasi.sql
+
+# Untuk kedua script export - opsional, kalau kosong export semua kecamatan
+KECAMATAN_FILTER=KALIWIRO,LEKSONO,SELOMERTO,KALIKAJAR
 ```
 
-### Excel File Format
+## Cara pakai
 
-**Kecamatan (District) Excel:**
-| Column Index | Content |
-|---|---|
-| 3 | Kecamatan code (3-digit, zero-padded) |
-| 4 | Kecamatan name |
-
-**Kelurahan (Sub-district) Excel:**
-| Column Index | Content |
-|---|---|
-| 3 | Kecamatan code |
-| 4 | Kelurahan code (3-digit, zero-padded) |
-| 6 | Kelurahan name |
-
----
-
-## Usage
+### 1. Migrasi (sekali jalan, atau ulang dari nol)
 
 ```bash
-python main.py
+# WAJIB truncate dulu kalau mau run ulang, supaya data tidak dobel
+psql -U $DB_USER -d $DB_NAME -c "TRUNCATE TABLE map_bidang, map_blok, map_kelurahan, map_bangunan, map_jalan, map_sungai RESTART IDENTITY;"
+
+uv run main.py
 ```
 
-The script will:
-1. Scan `SOURCE_PATH` for `.TAB` files
-2. Filter to only target files (plain numeric or ending in `bl`)
-3. Detect geometry type per file
-4. Convert each file to a `.sql` dump and a `.qmd` metadata file
-5. Save outputs organized under `SAVE_PATH`
-
----
-
-## Output Structure
-
+Cek ringkasan di akhir log:
 ```
-SAVE_PATH/
-└── {kec_code}-{KEC_NAME}/
-    ├── {kec_code}{kel_code}{kel_code}.sql       # qgis_kelurahan
-    ├── {kec_code}{kel_code}{kel_code}.qmd
-    └── {kel_code}-{KEL_NAME}/
-        ├── {full_code}.sql                       # qgis_location
-        ├── {full_code}.qmd
-        └── blok/
-            ├── {full_code}bl.sql                 # qgis_blok
-            └── {full_code}bl.qmd
+RINGKASAN MIGRASI
+Bidang     : ... masuk, ... dilewati
+Blok       : ... masuk, ... dilewati
+Bangunan   : ... masuk, ... dilewati
+Jalan      : ... masuk, ... dilewati
+Sungai     : ... masuk, ... dilewati
+Kelurahan  : ... masuk, ... dilewati, ... gagal (rollback)
+Nama Kel.  : ... berhasil diupdate, ... kode tidak ketemu di map_kelurahan
 ```
 
----
+`Kelurahan gagal (rollback)` harus **0**. Kalau tidak, cek traceback-nya sebelum lanjut - jangan asumsikan datanya aman.
 
-## Target File Convention
+### 2. Export ke CSV per kecamatan per tabel
 
-| File Pattern | Table | Description |
-|---|---|---|
-| `XXXXXXXXXX.TAB` (digits only) | `qgis_location` / `qgis_kelurahan` | Location or sub-district boundary |
-| `XXXXXXXXXXbl.TAB` | `qgis_blok` | Block boundary |
+```bash
+uv run export_csv.py
+```
 
-All other suffixes (`jl`, `sg`, `si`, `tx`, `bg`, etc.) are skipped automatically.
+Hasil: `<Jenis>_<NamaKecamatan>_<KodeKecamatan>.csv` (mis. `Bidang_Kaliwiro_040.csv`), kolom geometri dalam format hex WKB.
 
----
+### 3. Export ke 1 file `.sql` standalone (schema + data)
 
-## How It Works
+```bash
+uv run export_sql.py
+```
 
-1. **`directory_mapping()`** — Reads Excel files to build a code→name lookup for Kecamatan and Kelurahan.
-2. **`get_geometry_type()`** — Runs `ogrinfo` on each file to detect the geometry type before conversion.
-3. **`build_ogr2ogr_cmd()`** — Constructs the appropriate `ogr2ogr` command:
-   - `MULTIPOLYGON` / `UNKNOWN` → uses `-nlt POLYGON` + `-explodecollections`
-   - `POLYGON` → uses `-nlt CONVERT_TO_POLYGON`
-4. **`clean_sql()`** — Strips all non-`INSERT INTO` lines from the output SQL and normalizes column name prefixes.
-5. **`create_qmd()`** — Writes a QGIS metadata file with WGS 84 (EPSG:4326) CRS definition.
+Hasil: 1 file `.sql` berisi `CREATE EXTENSION postgis`, `CREATE TABLE IF NOT EXISTS` untuk ke-6 tabel (skema standalone, **tanpa** foreign key ke tabel `users` - supaya bisa dijalankan di database kosong tanpa dependensi tabel lain), dan semua `INSERT` untuk kecamatan yang di-filter. Siap dipakai:
+```bash
+psql -U <user> -d <database_baru> -f result/hasil_migrasi.sql
+```
 
----
+## Aturan bisnis penting
 
-## License
+### Proyeksi (CRS)
+File `.TAB` sumber **tidak semua** dalam CRS yang sama - sebagian proyeksi TM-3 (meter), sebagian sudah WGS84 (derajat). Kode selalu baca CRS asli tiap file dan transform ke `EPSG:4326`, tidak pernah asumsi.
 
-MIT License — see [LICENSE](LICENSE) for details.
+### NOP bidang (`map_bidang`)
+- NOP kosong, atau `kd_jns_op` (karakter terakhir) berupa strip `-` asli dari data → **di-skip**
+- NOP 17 digit (kd_jns_op memang tidak diisi di sumber) → tetap masuk, `kd_jns_op = '-'`
+- NOP rusak/ada huruf/format aneh tapi ada isinya → **tetap masuk**, kode wilayah diambil dari nama file (bukan dari NOP), field lain (`kd_blok`/`no_urut`/`kd_jns_op`) diisi `-`, NOP asli disimpan apa adanya untuk audit
+
+### NOP bangunan (`map_bangunan`)
+- NOP 21 karakter = NOP standar 18 digit + 3 digit nomor urut bangunan
+- **Semua** baris dimasukkan, termasuk NOP kosong (jadi `nop = '0'`, kode wilayah tetap dari nama file) - tidak ada yang di-skip karena NOP
+
+### Jalan (`map_jalan`) & Sungai (`map_sungai`)
+- Nama kosong → `'Tanpa Nama'`
+- Tipe: dicari lewat regex field apapun yang namanya mengandung `tipe`/`type` (field ini variasinya banyak antar file: `d_tipe_jln`, `d_type_jln`, `d_type`, dst - tidak di-hardcode ke satu nama). Kalau ketemu & valid sesuai `CHECK constraint` tabel → dipakai. Kalau tidak ketemu → default `'lokal'` (jalan) / `'sungai'` (sungai)
+- `panjang` diisi dari field lebar sumber (`d_lbr_jln` / `d_lbr_sng`) - angka `0` tetap disimpan `0`, string kosong/`None` jadi `NULL`
+- **Khusus `map_jalan`**: `created_by` dan `updated_by` di-hardcode `1` (bukan dari `DEFAULT_USER_ID`)
+- Nama field di file sumber ternyata tidak konsisten (typo antar file, mis. `d_nm_jln` vs `d_nm`, `d_lbr_sng` vs `d_lbr_jln`) - kode mencoba beberapa kandidat nama field secara berurutan
+- Field yang tidak ada di skema suatu file diakses lewat `ambil_field_aman()` (return `None`, bukan crash `KeyError`)
+
+### Nama kelurahan (`map_kelurahan.name`)
+File `.TAB` bidang/blok **tidak** punya info nama kelurahan. Nama diisi otomatis dari file index terpisah (pola `<7 digit>.TAB`, field `D_KD_KEL` + `D_NM_KEL`) yang berisi daftar lengkap kelurahan per kecamatan - termasuk kelurahan yang tidak punya file bidang/blok sendiri (makanya wajar ada beberapa kode dari index ini yang "tidak ketemu" pasangannya di `map_kelurahan`).
+
+### Nama blok (`map_blok.name`)
+Diisi otomatis format `"Blok " + kd_blok` (sumber tidak punya field nama blok).
+
+## Known limitations
+
+- Tidak semua kelurahan/desa di kabupaten Wonosobo punya file `.TAB` di folder sumber - sebagian file memang tidak ada (bukan bug migrasi).
+- Beberapa file sumber punya anomali penamaan (mis. file bangunan dengan jumlah digit salah) - dilewati dengan warning eksplisit di log, tidak menghentikan proses.
+- `hasil_skip.csv` mencatat semua baris bidang/blok/bangunan/jalan/sungai yang di-skip beserta alasannya, untuk keperluan audit/tindak lanjut manual.
+
+## Validasi setelah migrasi
+
+Contoh query pengecekan cepat:
+
+```sql
+-- Geometri valid semua?
+SELECT COUNT(*) FROM map_bidang WHERE NOT ST_IsValid(geom);
+
+-- SRID konsisten?
+SELECT DISTINCT ST_SRID(geom) FROM map_bidang;
+
+-- Jumlah baris per kecamatan cocok ke file export?
+SELECT k.name, COUNT(*) FROM map_bidang b
+JOIN map_kecamatan k ON b.kd_kecamatan = k.kd_kecamatan
+GROUP BY k.name ORDER BY k.name;
+```
+
+Bandingkan hasil `SELECT COUNT(*)` ke `grep -c "^INSERT"` (SQL) atau jumlah baris CSV (`wc -l` dikurangi 1 untuk header) untuk memastikan data yang diekspor sinkron 100% dengan database.
