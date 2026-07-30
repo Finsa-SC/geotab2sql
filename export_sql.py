@@ -1,10 +1,10 @@
 """
 export_sql.py
 ==============
-Export data hasil migrasi (map_kelurahan, map_blok, map_bidang, map_bangunan)
-dari PostgreSQL menjadi SATU FILE .sql UTUH yang berisi:
+Export data hasil migrasi (map_kelurahan, map_blok, map_bidang, map_bangunan,
+map_jalan, map_sungai) dari PostgreSQL menjadi SATU FILE .sql UTUH yang berisi:
     1. CREATE EXTENSION postgis (kalau belum ada)
-    2. CREATE TABLE untuk ke-4 tabel (skema standalone, TANPA foreign key ke
+    2. CREATE TABLE untuk ke-6 tabel (skema standalone, TANPA foreign key ke
        tabel users, supaya bisa dijalankan di database KOSONG tanpa dependensi
        tabel lain)
     3. INSERT semua data untuk kecamatan yang di-filter (default: grup A)
@@ -111,6 +111,38 @@ CREATE TABLE IF NOT EXISTS map_bangunan (
     created_at timestamp(0) without time zone,
     updated_at timestamp(0) without time zone
 );
+
+CREATE TABLE IF NOT EXISTS map_jalan (
+    id bigserial PRIMARY KEY,
+    nama_jalan character varying(255),
+    tipe_jalan character varying(255)
+        CHECK (tipe_jalan IN ('arteri','kolektor','lokal','lingkungan','tol')),
+    kd_kecamatan character(3),
+    kd_kelurahan character(3),
+    panjang numeric(10,2),
+    geom geometry(LineString,4326),
+    created_by bigint,
+    updated_by bigint,
+    deleted_at timestamp(0) without time zone,
+    created_at timestamp(0) without time zone,
+    updated_at timestamp(0) without time zone
+);
+
+CREATE TABLE IF NOT EXISTS map_sungai (
+    id bigserial PRIMARY KEY,
+    nama_sungai character varying(255),
+    tipe character varying(255)
+        CHECK (tipe IN ('sungai','saluran_irigasi','saluran_drainase','danau')),
+    kd_kecamatan character(3),
+    kd_kelurahan character(3),
+    panjang numeric(10,2),
+    geom geometry(LineString,4326),
+    created_by bigint,
+    updated_by bigint,
+    deleted_at timestamp(0) without time zone,
+    created_at timestamp(0) without time zone,
+    updated_at timestamp(0) without time zone
+);
 """.strip()
 
 # ---------------------------------------------------------------------------
@@ -137,6 +169,14 @@ KOLOM_PER_TABEL = {
         "no_urut", "kd_jns_op", "nop", "geom_wkt",
         "created_by", "created_at", "updated_at",
     ],
+    "map_jalan": [
+        "nama_jalan", "tipe_jalan", "kd_kecamatan", "kd_kelurahan",
+        "panjang", "geom_wkt", "created_by", "created_at", "updated_at",
+    ],
+    "map_sungai": [
+        "nama_sungai", "tipe", "kd_kecamatan", "kd_kelurahan",
+        "panjang", "geom_wkt", "created_by", "created_at", "updated_at",
+    ],
 }
 
 JENIS_PER_TABEL = {
@@ -144,6 +184,8 @@ JENIS_PER_TABEL = {
     "map_blok": "Blok",
     "map_bidang": "Bidang",
     "map_bangunan": "Bangunan",
+    "map_jalan": "Jalan",
+    "map_sungai": "Sungai",
 }
 
 
@@ -172,6 +214,10 @@ def ambil_daftar_kecamatan(conn, filter_nama: set[str] | None) -> list[dict]:
             SELECT kd_kecamatan FROM map_bidang
             UNION
             SELECT kd_kecamatan FROM map_bangunan
+            UNION
+            SELECT kd_kecamatan FROM map_jalan
+            UNION
+            SELECT kd_kecamatan FROM map_sungai
         ) x
         ORDER BY kd_kecamatan
     """
@@ -232,9 +278,12 @@ def tulis_insert_tabel(conn, f, nama_tabel: str, kd_kecamatan: str, label_kecama
             nilai_final = []
             for idx, k in enumerate(kolom):
                 if k == "geom_wkt":
-                    nilai_final.append(sql.SQL(
-                        "ST_SetSRID(ST_GeomFromText({}), 4326)"
-                    ).format(sql.Literal(row[idx])))
+                    if row[idx] is None:
+                        nilai_final.append(sql.SQL("NULL"))
+                    else:
+                        nilai_final.append(sql.SQL(
+                            "ST_SetSRID(ST_GeomFromText({}), 4326)"
+                        ).format(sql.Literal(row[idx])))
                 else:
                     nilai_final.append(sql.Literal(row[idx]))
 

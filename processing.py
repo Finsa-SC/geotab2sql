@@ -2,22 +2,30 @@
 processing.py
 ==============
 Migrasi peta GeoTab (.TAB) kabupaten Wonosobo -> PostgreSQL (PostGIS) secara LANGSUNG
-(tanpa generate file .sql perantara), untuk 3 tabel: map_bidang, map_blok, map_kelurahan.
+(tanpa generate file .sql perantara), untuk tabel: map_kelurahan, map_blok,
+map_bidang, map_bangunan, map_jalan, map_sungai.
 
 Pola nama file (hasil observasi ogrinfo):
-  - "<10 digit>.TAB"    -> level BIDANG (field: d_nop [18 digit], d_luas)
-  - "<10 digit>bl.TAB"  -> level BLOK   (field: d_blok [13 digit])
-  - "<7 digit>.TAB"     -> INDEX NAMA KELURAHAN per kecamatan
-                           (field: D_KD_KEL [10 digit], D_NM_KEL [nama asli])
-                           Berisi daftar LENGKAP kelurahan dalam 1 kecamatan,
-                           termasuk yang tidak punya file bidang/blok sendiri.
-  - selain itu (bg/jl/sg/si/tx, dst) -> DI LUAR SCOPE, dilewati.
+  - "<10 digit>.TAB"     -> level BIDANG (field: d_nop [18/21 digit], d_luas)
+  - "<10 digit>bl.TAB"   -> level BLOK   (field: d_blok [13 digit])
+  - "<10 digit>bg.TAB"   -> level BANGUNAN (field: d_nop [21 karakter])
+  - "<10 digit>jl.TAB"   -> level JALAN  (field: d_nm_jln, d_lbr_jln, variasi
+                            nama field tipe: d_tipe_jln/d_type_jln/d_type/dst)
+  - "<10 digit>sg.TAB"   -> level SUNGAI (field: d_nm_sng/d_nm, d_lbr_sng/d_lbr_jln,
+                            variasi nama field tipe sama seperti jalan)
+  - "<7 digit>.TAB"      -> INDEX NAMA KELURAHAN per kecamatan
+                            (field: D_KD_KEL [10 digit], D_NM_KEL [nama asli])
+                            Berisi daftar LENGKAP kelurahan dalam 1 kecamatan,
+                            termasuk yang tidak punya file bidang/blok sendiri.
+  - selain itu (si/tx, dst) -> DI LUAR SCOPE, dilewati.
 
 10 digit di awal nama file = kd_propinsi(2) + kd_dati2(2) + kd_kecamatan(3) + kd_kelurahan(3)
 
 NOP standar 18 digit:
   kd_propinsi(2) + kd_dati2(2) + kd_kecamatan(3) + kd_kelurahan(3)
   + kd_blok(3) + no_urut(4) + kd_jns_op(1)
+
+NOP bangunan 21 karakter = NOP standar 18 digit + 3 digit nomor urut bangunan.
 
 Kode blok 13 digit (field d_blok):
   kd_propinsi(2) + kd_dati2(2) + kd_kecamatan(3) + kd_kelurahan(3) + kd_blok(3)
@@ -35,7 +43,7 @@ CATATAN PENTING SOAL PROYEKSI:
   TIDAK hardcode asumsi "semua sudah 4326".
 
 Requirement:
-    pip install psycopg2-binary GDAL --break-system-packages
+    pip install psycopg2-binary GDAL python-dotenv --break-system-packages
     (GDAL versi python harus sama dengan versi gdal/ogr2ogr yang terpasang di sistem)
 
 Contoh pemakaian:
@@ -76,6 +84,7 @@ RE_KELURAHAN_INDEX = re.compile(r"^(\d{7})\.TAB$", re.IGNORECASE)
 RE_BANGUNAN = re.compile(r"^(\d{10})BG\.TAB$", re.IGNORECASE)
 RE_BANGUNAN_ANEH = re.compile(r"^\d+BG\.TAB$", re.IGNORECASE)  # untuk deteksi nama file bg yang jumlah digitnya salah
 RE_JALAN = re.compile(r"^(\d{10})JL\.TAB$", re.IGNORECASE)
+RE_SUNGAI = re.compile(r"^(\d{10})SG\.TAB$", re.IGNORECASE)
 
 NOP_LEN = 18
 KODE_BLOK_LEN = 13
@@ -111,7 +120,7 @@ def parse_nop(nop_raw: str | None, kode_wilayah_file: KodeWilayah):
     """
     Parsing NOP dengan aturan bisnis (dikonfirmasi tim lapangan):
       - NOP kosong/tidak ada sama sekali -> SKIP (return None)
-      - kd_jns_op (karakter terakhir NOP) berupa strip "-" -> SKIP (return None)
+      - kd_jns_op (karakter terakhir NOP) berupa strip "-" ASLI dari data -> SKIP
       - SELAIN itu, NOP TETAP DIIKUTSERTAKAN walau formatnya rusak/human error
         (kurang digit, ada huruf nyempil, dll) - selama NOP-nya ada isinya.
 
@@ -122,6 +131,10 @@ def parse_nop(nop_raw: str | None, kode_wilayah_file: KodeWilayah):
     sedangkan kd_blok/no_urut/kd_jns_op diisi placeholder "-", dan NOP asli
     (apa adanya, termasuk kalau ada huruf) tetap disimpan di kolom nop untuk
     keperluan audit.
+
+    PENTING: placeholder "-" untuk kasus 17-digit (kd_jns_op memang tidak ada
+    di sumber) TIDAK dianggap sebagai aturan skip strip - itu beda dari kasus
+    strip ASLI yang eksplisit ada di data 18-karakter.
     """
     if not nop_raw:
         return None
@@ -309,7 +322,7 @@ def bersihkan_geometri(geom: "ogr.Geometry | None") -> "ogr.Geometry | None":
 
 def pecah_jadi_linestring(geom: "ogr.Geometry | None") -> list:
     """
-    Paksa geometry jadi list LineString murni (untuk data jalan):
+    Paksa geometry jadi list LineString murni (untuk data jalan/sungai):
       - LineString      -> [geom]
       - MultiLineString -> [tiap sub-garis dipisah jadi baris sendiri]
       - tipe lain       -> [] (dilewati / dianggap tidak valid)
@@ -350,6 +363,88 @@ def ambil_field_aman(feat: "ogr.Feature", nama_field: str):
     if idx == -1:
         return None
     return feat.GetField(idx)
+
+
+# Nilai valid untuk kolom tipe_jalan / tipe (sungai) sesuai CHECK constraint
+TIPE_JALAN_VALID = {"arteri", "kolektor", "lokal", "lingkungan", "tol"}
+TIPE_SUNGAI_VALID = {"sungai", "saluran_irigasi", "saluran_drainase", "danau"}
+
+# Pola regex untuk MENEMUKAN field apapun yang berkaitan dengan "tipe/type",
+# tanpa hardcode nama field spesifik - soalnya penamaan field di sumber data
+# ternyata sangat bervariasi antar file (d_tipe_jln, d_type_jln, d_type, dst)
+# dan bisa saja ada variasi lain yang belum ketemu.
+POLA_FIELD_TIPE = re.compile(r"tipe|type", re.IGNORECASE)
+
+
+def cari_nilai_tipe_valid(feat: "ogr.Feature", nilai_valid: set[str]) -> str | None:
+    """
+    Scan SEMUA field yang ada di feature (bukan cek nama tertentu), cari yang
+    namanya mengandung 'tipe'/'type' (regex, case-insensitive). Kalau nilainya
+    ada isi dan cocok dengan nilai_valid (sesuai CHECK constraint tabel),
+    kembalikan nilai itu. Kalau tidak ada field yang cocok / isinya tidak
+    valid, return None (fallback ditentukan oleh pemanggil).
+    """
+    defn = feat.GetDefnRef()
+    for i in range(defn.GetFieldCount()):
+        nama_field = defn.GetFieldDefn(i).GetNameRef()
+        if not POLA_FIELD_TIPE.search(nama_field):
+            continue
+        nilai = feat.GetField(i)
+        if nilai is None:
+            continue
+        nilai_bersih = str(nilai).strip().lower()
+        if nilai_bersih in nilai_valid:
+            return nilai_bersih
+    return None
+
+
+def tentukan_tipe_jalan(feat: "ogr.Feature") -> str:
+    """
+    Tentukan tipe_jalan dengan prioritas:
+      1. Field apapun yang namanya mengandung 'tipe'/'type' (regex) - kalau
+         ada isinya DAN valid sesuai CHECK constraint -> pakai itu.
+      2. Kalau tidak ketemu -> cek d_kd_jln, kalau 0 (atau tidak ada) -> 'lokal'.
+      3. Fallback akhir -> 'lokal'.
+    """
+    nilai = cari_nilai_tipe_valid(feat, TIPE_JALAN_VALID)
+    if nilai:
+        return nilai
+
+    kode = ambil_field_aman(feat, "d_kd_jln")
+    if kode is None or kode == 0:
+        return "lokal"
+
+    # Kode selain 0 belum ada mapping-nya - fallback aman ke 'lokal'.
+    return "lokal"
+
+
+def tentukan_tipe_sungai(feat: "ogr.Feature") -> str:
+    """
+    Tentukan tipe (map_sungai) dengan prioritas:
+      1. Field apapun yang namanya mengandung 'tipe'/'type' (regex) - kalau
+         ada isinya DAN valid sesuai CHECK constraint -> pakai itu.
+      2. Kalau tidak ketemu / kosong -> default 'sungai'.
+    """
+    nilai = cari_nilai_tipe_valid(feat, TIPE_SUNGAI_VALID)
+    if nilai:
+        return nilai
+    return "sungai"
+
+
+# Nama field untuk nama & lebar sungai ternyata juga bervariasi antar file
+# (d_nm_sng vs d_nm, d_lbr_sng vs d_lbr_jln yang salah ketik) - dicek
+# berurutan sesuai prioritas.
+FIELD_NAMA_SUNGAI_KANDIDAT = ["d_nm_sng", "d_nm"]
+FIELD_LEBAR_SUNGAI_KANDIDAT = ["d_lbr_sng", "d_lbr_jln"]
+
+
+def ambil_field_kandidat(feat: "ogr.Feature", daftar_nama_field: list[str]):
+    """Coba beberapa kemungkinan nama field berurutan, pakai yang pertama ketemu."""
+    for nama_field in daftar_nama_field:
+        nilai = ambil_field_aman(feat, nama_field)
+        if nilai is not None:
+            return nilai
+    return None
 
 
 def dapatkan_transformer_ke_wgs84(layer: "ogr.Layer") -> "osr.CoordinateTransformation | None":
@@ -396,6 +491,7 @@ class MigrasiWonosobo:
             "nama_kelurahan_update": 0, "nama_kelurahan_tidak_ketemu": 0,
             "bangunan_ok": 0, "bangunan_skip": 0,
             "jalan_ok": 0, "jalan_skip": 0,
+            "sungai_ok": 0, "sungai_skip": 0,
         }
 
         # Menampung detail baris yang di-skip, untuk diekspor ke CSV di akhir
@@ -441,6 +537,7 @@ class MigrasiWonosobo:
         file_index_kelurahan: list[str] = []
         file_bangunan: dict[str, str] = {}
         file_jalan: dict[str, str] = {}
+        file_sungai: dict[str, str] = {}
 
         for path in semua_tab:
             nama = os.path.basename(path)
@@ -472,16 +569,25 @@ class MigrasiWonosobo:
                 file_jalan[m_jalan.group(1)] = path
                 continue
 
+            m_sungai = RE_SUNGAI.match(nama)
+            if m_sungai:
+                file_sungai[m_sungai.group(1)] = path
+                continue
+
             m_index_kel = RE_KELURAHAN_INDEX.match(nama)
             if m_index_kel:
                 file_index_kelurahan.append(path)
                 continue
-            # selain pola di atas (sg/si/tx, dst) -> di luar scope, dilewati
+            # selain pola di atas (si/tx, dst) -> di luar scope, dilewati
 
-        semua_kode = sorted(set(file_bidang) | set(file_blok) | set(file_bangunan) | set(file_jalan))
+        semua_kode = sorted(
+            set(file_bidang) | set(file_blok) | set(file_bangunan)
+            | set(file_jalan) | set(file_sungai)
+        )
         log.info(
-            "Ditemukan %d kelurahan (file bidang: %d, file blok: %d, file bangunan: %d, file jalan: %d)",
-            len(semua_kode), len(file_bidang), len(file_blok), len(file_bangunan), len(file_jalan),
+            "Ditemukan %d kelurahan (bidang: %d, blok: %d, bangunan: %d, jalan: %d, sungai: %d)",
+            len(semua_kode), len(file_bidang), len(file_blok),
+            len(file_bangunan), len(file_jalan), len(file_sungai),
         )
 
         for kode in semua_kode:
@@ -509,6 +615,11 @@ class MigrasiWonosobo:
                     self.proses_jalan(kode, file_jalan[kode])
                 else:
                     log.warning("[%s] tidak ada file jalan", kode)
+
+                if kode in file_sungai:
+                    self.proses_sungai(kode, file_sungai[kode])
+                else:
+                    log.warning("[%s] tidak ada file sungai", kode)
 
                 # Prioritaskan dissolve dari BLOK (lebih sedikit poligon -> lebih ringan
                 # & sudah representasi batas administratif), fallback ke BIDANG.
@@ -782,12 +893,14 @@ class MigrasiWonosobo:
 
         Aturan bisnis:
           - nama_jalan kosong -> 'Tanpa Nama'
-          - tipe_jalan: sumber tidak punya field ini sama sekali -> selalu 'lokal'
-          - kd_kecamatan/kd_kelurahan: dari nama file (sumber tidak punya field ini)
+          - tipe_jalan: cari field apapun yang namanya mengandung tipe/type
+            (regex), kalau ada & valid pakai itu; kalau tidak -> 'lokal'
+          - kd_kecamatan/kd_kelurahan: dari nama file
           - panjang: diisi dari field d_lbr_jln (lebar) sesuai arahan tim -
-            NOL tetap disimpan sebagai 0, bukan NULL. Kalau field-nya sendiri
-            tidak ada (None), baru jadi NULL.
-          - kolom lain yang tidak ada datanya -> NULL
+            NOL tetap disimpan sebagai 0, bukan NULL. String kosong/None yang
+            jadi NULL.
+          - created_by & updated_by: KHUSUS map_jalan, keduanya diisi 1
+            (bukan default_user_id dari .env, sesuai arahan tim).
         """
         ds = ogr.Open(path)
         if ds is None:
@@ -819,6 +932,8 @@ class MigrasiWonosobo:
             else:
                 panjang = panjang_raw
 
+            tipe = tentukan_tipe_jalan(feat)
+
             garis_list = pecah_jadi_linestring(feat.GetGeometryRef())
             if not garis_list:
                 self.stat["jalan_skip"] += 1
@@ -845,7 +960,105 @@ class MigrasiWonosobo:
 
                 wkt = garis.ExportToWkt()
                 rows.append((
-                    nama_jalan, "lokal",
+                    nama_jalan, tipe,
+                    kode_wilayah_file.kd_kecamatan, kode_wilayah_file.kd_kelurahan,
+                    panjang, wkt,
+                ))
+
+        ds = None
+
+        if rows:
+            # created_by & updated_by khusus map_jalan diisi 1 (bukan
+            # default_user_id), sesuai arahan tim - dihardcode di template.
+            sql = """
+                INSERT INTO map_jalan
+                    (nama_jalan, tipe_jalan, kd_kecamatan, kd_kelurahan, panjang, geom,
+                     created_by, updated_by, created_at, updated_at)
+                VALUES %s
+            """
+            template = (
+                "(%s,%s,%s,%s,%s,"
+                "ST_SetSRID(ST_GeomFromText(%s),4326),1,1,NOW(),NOW())"
+            )
+            with self.conn.cursor() as cur:
+                psycopg2.extras.execute_values(cur, sql, rows, template=template, page_size=500)
+
+        self.stat["jalan_ok"] += len(rows)
+        log.info("[%s] jalan: %d baris masuk", kode_kelurahan, len(rows))
+
+    # ------------------------------------------------------------------
+    # SUNGAI
+    # ------------------------------------------------------------------
+
+    def proses_sungai(self, kode_kelurahan: str, path: str):
+        """
+        Proses file sungai (pola nama: <10 digit>sg.TAB).
+        Nama field ternyata bervariasi antar file (d_nm_sng vs d_nm,
+        d_lbr_sng vs d_lbr_jln yang salah ketik) - pakai ambil_field_kandidat
+        buat coba beberapa kemungkinan berurutan.
+
+        Aturan bisnis:
+          - nama_sungai kosong -> 'Tanpa Nama'
+          - tipe kosong -> 'sungai' (cari dulu field apapun yang namanya
+            mengandung tipe/type via regex, kalau ada & valid pakai itu)
+          - kd_kecamatan/kd_kelurahan: dari nama file
+          - panjang: dari field lebar (sesuai pola sama seperti jalan),
+            0 tetap 0, string kosong/None jadi NULL
+        """
+        ds = ogr.Open(path)
+        if ds is None:
+            log.error("[%s] gagal buka file sungai: %s", kode_kelurahan, path)
+            return
+        layer = ds.GetLayer(0)
+        transformer = dapatkan_transformer_ke_wgs84(layer)
+        kode_wilayah_file = parse_kode_dari_nama_file(kode_kelurahan)
+
+        rows = []
+
+        for feat in layer:
+            nama_raw = ambil_field_kandidat(feat, FIELD_NAMA_SUNGAI_KANDIDAT)
+            nama_sungai = (nama_raw or "").strip()
+            if not nama_sungai:
+                nama_sungai = "Tanpa Nama"
+
+            panjang_raw = ambil_field_kandidat(feat, FIELD_LEBAR_SUNGAI_KANDIDAT)
+            if panjang_raw is None:
+                panjang = None
+            elif isinstance(panjang_raw, str):
+                panjang_raw = panjang_raw.strip()
+                panjang = panjang_raw if panjang_raw else None
+            else:
+                panjang = panjang_raw
+
+            tipe = tentukan_tipe_sungai(feat)
+
+            garis_list = pecah_jadi_linestring(feat.GetGeometryRef())
+            if not garis_list:
+                self.stat["sungai_skip"] += 1
+                log.warning(
+                    "[%s] sungai '%s' geometrinya bukan LineString/MultiLineString, dilewati",
+                    kode_kelurahan, nama_sungai,
+                )
+                self.catat_skip(kode_kelurahan, "sungai", nama_sungai, "geometri bukan LineString/MultiLineString")
+                continue
+
+            for garis in garis_list:
+                garis = bersihkan_geometri_garis(garis)
+                if garis is None:
+                    self.stat["sungai_skip"] += 1
+                    log.warning(
+                        "[%s] sungai '%s' geometrinya kosong/invalid, dilewati",
+                        kode_kelurahan, nama_sungai,
+                    )
+                    self.catat_skip(kode_kelurahan, "sungai", nama_sungai, "geometri kosong/invalid")
+                    continue
+
+                if transformer is not None:
+                    garis.Transform(transformer)
+
+                wkt = garis.ExportToWkt()
+                rows.append((
+                    nama_sungai, tipe,
                     kode_wilayah_file.kd_kecamatan, kode_wilayah_file.kd_kelurahan,
                     panjang, wkt, self.default_user_id,
                 ))
@@ -854,8 +1067,8 @@ class MigrasiWonosobo:
 
         if rows:
             sql = """
-                INSERT INTO map_jalan
-                    (nama_jalan, tipe_jalan, kd_kecamatan, kd_kelurahan, panjang, geom,
+                INSERT INTO map_sungai
+                    (nama_sungai, tipe, kd_kecamatan, kd_kelurahan, panjang, geom,
                      created_by, created_at, updated_at)
                 VALUES %s
             """
@@ -866,8 +1079,8 @@ class MigrasiWonosobo:
             with self.conn.cursor() as cur:
                 psycopg2.extras.execute_values(cur, sql, rows, template=template, page_size=500)
 
-        self.stat["jalan_ok"] += len(rows)
-        log.info("[%s] jalan: %d baris masuk", kode_kelurahan, len(rows))
+        self.stat["sungai_ok"] += len(rows)
+        log.info("[%s] sungai: %d baris masuk", kode_kelurahan, len(rows))
 
     # ------------------------------------------------------------------
     # KELURAHAN (dissolve)
@@ -980,6 +1193,7 @@ class MigrasiWonosobo:
         log.info("Blok       : %d masuk, %d dilewati", self.stat["blok_ok"], self.stat["blok_skip"])
         log.info("Bangunan   : %d masuk, %d dilewati", self.stat["bangunan_ok"], self.stat["bangunan_skip"])
         log.info("Jalan      : %d masuk, %d dilewati", self.stat["jalan_ok"], self.stat["jalan_skip"])
+        log.info("Sungai     : %d masuk, %d dilewati", self.stat["sungai_ok"], self.stat["sungai_skip"])
         log.info(
             "Kelurahan  : %d masuk, %d dilewati, %d gagal (rollback)",
             self.stat["kelurahan_ok"], self.stat["kelurahan_skip"], self.stat["kelurahan_gagal"],
@@ -993,7 +1207,7 @@ class MigrasiWonosobo:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Migrasi peta GeoTab Wonosobo (kelurahan/blok/bidang) langsung ke PostgreSQL"
+        description="Migrasi peta GeoTab Wonosobo (kelurahan/blok/bidang/bangunan/jalan/sungai) langsung ke PostgreSQL"
     )
     parser.add_argument(
         "--source", required=True,
@@ -1009,7 +1223,7 @@ def main():
     )
     parser.add_argument(
         "--user-id", type=int, default=None,
-        help="ID user (kolom users.id) untuk diisikan ke map_bidang.created_by, opsional",
+        help="ID user (kolom users.id) untuk diisikan ke created_by tabel-tabel lain, opsional",
     )
     parser.add_argument(
         "--csv-output", default="hasil_skip.csv",
