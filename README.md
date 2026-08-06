@@ -31,7 +31,7 @@ hasil_skip.csv       -> (hasil run) daftar baris yang di-skip beserta alasannya
 cp .env.example .env
 # isi .env sesuai kredensial & path kamu (lihat bagian Konfigurasi di bawah)
 
-uv sync  # atau: pip install -r requirements.txt --break-system-packages
+uv sync  # atau: pip install . --break-system-packages
 ```
 
 Requirement: PostgreSQL + PostGIS, GDAL (versi python harus sama dengan `ogr2ogr` di sistem), `psycopg2-binary`, `python-dotenv`.
